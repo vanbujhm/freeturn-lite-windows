@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 
 final class CoreConfigTest {
     private static final String KEY = "ab".repeat(32);
+    private static final Path SESSION = createSessionFile();
     private static final String KCP_JSON = "{\"nodelay\":1,\"interval\":40,\"resend\":2,\"nc\":1,"
             + "\"sndwnd\":256,\"rcvwnd\":128,\"mtu\":1200,\"acknodelay\":false}";
 
@@ -32,8 +33,9 @@ final class CoreConfigTest {
         run("link with garbage after object is rejected", CoreConfigTest::linkWithTrailingGarbageIsRejected);
         run("vk command carries options", CoreConfigTest::vkCommandCarriesOptions);
         run("streams-per-cred 10 is passed", CoreConfigTest::streamsPerCredTenIsPassed);
-        run("advanced captcha is passed", CoreConfigTest::advancedCaptchaIsPassed);
-        run("manual captcha turns advanced off", CoreConfigTest::manualCaptchaTurnsAdvancedOff);
+        run("vk command passes session file", CoreConfigTest::vkCommandPassesSessionFile);
+        run("vk needs session", CoreConfigTest::vkNeedsSession);
+        run("old captcha settings are dropped", CoreConfigTest::oldCaptchaSettingsAreDropped);
         run("direct command omits vk flags", CoreConfigTest::directCommandOmitsVkFlags);
         run("timing needs obfuscation", CoreConfigTest::timingNeedsObfuscation);
         run("kcp flags need tcp mode", CoreConfigTest::kcpFlagsNeedTcpMode);
@@ -44,7 +46,7 @@ final class CoreConfigTest {
         run("saved config restores new fields", CoreConfigTest::savedConfigRestoresNewFields);
         if (args.length > 0) {
             run("core accepts every generated flag", () -> coreAcceptsEveryFlag(args[0]));
-            run("core accepts advanced captcha", () -> coreAcceptsAdvancedCaptcha(args[0]));
+            run("core without vk session stops with a hint", () -> coreWithoutSessionStops(args[0]));
             run("stop lets core finish cleanly", () -> stopLetsCoreFinishCleanly(args[0]));
         }
         if (failures > 0) {
@@ -125,32 +127,44 @@ final class CoreConfigTest {
         assertEquals("10", valueOf(config.command(), "-streams-per-cred"));
     }
 
-    private static void advancedCaptchaIsPassed() {
+    private static void vkCommandPassesSessionFile() {
         CoreConfig config = vkConfig();
-        assertTrue(!config.command().contains("-advanced-captcha"), "advanced captcha is off by default");
-        config.advancedCaptcha = true;
-        assertTrue(config.command().contains("-advanced-captcha"), "advanced captcha flag");
+        assertEquals(SESSION.toString(), valueOf(config.command(), "-vk-cookies-file"));
+        for (String flag : List.of("-manual-captcha", "-advanced-captcha")) {
+            assertTrue(!config.command().contains(flag), flag + " was removed in core v5");
+        }
     }
 
-    private static void manualCaptchaTurnsAdvancedOff() {
+    private static void vkNeedsSession() throws Exception {
         CoreConfig config = vkConfig();
-        config.advancedCaptcha = true;
-        config.manualCaptcha = true;
-        List<String> command = config.command();
-        assertTrue(command.contains("-manual-captcha"), "manual captcha flag");
-        assertTrue(!command.contains("-advanced-captcha"), "advanced captcha with manual");
+        assertEquals("", config.validate());
+        config.vkSessionFile = SESSION.resolveSibling("missing-vk-session.json").toString();
+        assertTrue(config.validate().contains("Log in to VK"), "session error, got: " + config.validate());
+        config.provider = "direct";
+        assertEquals("", config.validate());
+    }
+
+    private static void oldCaptchaSettingsAreDropped() throws Exception {
+        Path file = Files.createTempFile("freeturn-config", ".properties");
+        try {
+            Files.writeString(file, "provider=vk\nmanualCaptcha=true\nadvancedCaptcha=true\n");
+            CoreConfig config = CoreConfig.load(file);
+            config.save(file);
+            String saved = Files.readString(file);
+            assertTrue(!saved.contains("Captcha"), "captcha keys must not be saved again: " + saved);
+        } finally {
+            Files.deleteIfExists(file);
+        }
     }
 
     private static void directCommandOmitsVkFlags() {
         CoreConfig config = vkConfig();
         config.provider = "direct";
         config.platform = "mobile";
-        config.manualCaptcha = true;
-        config.advancedCaptcha = true;
         config.udpTransport = true;
         List<String> command = config.command();
         assertEquals("direct", valueOf(command, "-provider"));
-        for (String flag : List.of("-links", "-streams-per-cred", "-platform", "-manual-captcha", "-advanced-captcha", "-transport")) {
+        for (String flag : List.of("-links", "-streams-per-cred", "-platform", "-vk-cookies-file", "-transport")) {
             assertTrue(!command.contains(flag), flag + " must be omitted");
         }
     }
@@ -208,7 +222,6 @@ final class CoreConfigTest {
             config.obfTimingMs = 25;
             config.routes = true;
             config.kcpFlags = "-kcp-mtu 1000";
-            config.advancedCaptcha = true;
             config.save(file);
 
             CoreConfig restored = CoreConfig.load(file);
@@ -217,7 +230,6 @@ final class CoreConfigTest {
             assertEquals(25, restored.obfTimingMs);
             assertTrue(restored.routes, "routes");
             assertEquals("-kcp-mtu 1000", restored.kcpFlags);
-            assertTrue(restored.advancedCaptcha, "advanced captcha");
         } finally {
             Files.deleteIfExists(file);
         }
@@ -231,7 +243,6 @@ final class CoreConfigTest {
         config.tcpMode = true;
         config.bond = true;
         config.udpTransport = true;
-        config.manualCaptcha = true;
         config.debug = true;
         config.dnsMode = "doh";
         config.dnsServers = "1.1.1.1";
@@ -243,13 +254,17 @@ final class CoreConfigTest {
         assertCoreParses(config);
     }
 
-    // Ручная капча отключает продвинутую, поэтому её флаг проверяется отдельно.
-    private static void coreAcceptsAdvancedCaptcha(String corePath) throws Exception {
+    // Без сессии ядро v5 не должно молча висеть: оно завершается и объясняет, что нужно.
+    private static void coreWithoutSessionStops(String corePath) throws Exception {
         CoreConfig config = vkConfig();
         config.corePath = corePath;
-        config.advancedCaptcha = true;
-        assertTrue(config.command().contains("-advanced-captcha"), "advanced captcha flag");
-        assertCoreParses(config);
+        config.clientId = "test-client";
+        config.vkSessionFile = SESSION.resolveSibling("missing-vk-session.json").toString();
+        Process process = new ProcessBuilder(config.command()).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(process.waitFor(20, TimeUnit.SECONDS), "core did not exit");
+        assertTrue(process.exitValue() != 0, "core must fail without a session, got: " + output);
+        assertTrue(output.contains("missing-vk-session.json"), "error names the session file: " + output);
     }
 
     private static void assertCoreParses(CoreConfig config) throws Exception {
@@ -311,10 +326,22 @@ final class CoreConfigTest {
 
     private static CoreConfig vkConfig() {
         CoreConfig config = new CoreConfig();
+        config.vkSessionFile = SESSION.toString();
         config.corePath = "core.exe";
         config.peer = "1.2.3.4:56000";
         config.links = "https://vk.ru/call/join/a\nhttps://vk.ru/call/join/b";
         return config;
+    }
+
+    private static Path createSessionFile() {
+        try {
+            Path file = Files.createTempFile("vk_session", ".json");
+            file.toFile().deleteOnExit();
+            Files.writeString(file, "{\"cookies\":\"remixsid=test\"}");
+            return file;
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String link(String extraFields) {

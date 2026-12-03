@@ -29,8 +29,6 @@ final class CoreConfig {
     boolean bond = false;
     String kcpFlags = "";
     boolean udpTransport = false;
-    boolean manualCaptcha = false;
-    boolean advancedCaptcha = false;
     boolean debug = false;
     boolean routes = false;
     String dnsMode = "auto";
@@ -45,6 +43,8 @@ final class CoreConfig {
     String wireGuardName = "freeturn-wg";
     int wireGuardMtu = 1280;
     boolean checkUpdates = true;
+    // Не сохраняется: сессия всегда в VkSession.FILE, тесты подставляют свой файл.
+    String vkSessionFile = VkSession.FILE.toString();
 
     static CoreConfig load() {
         return load(CONFIG_FILE);
@@ -75,8 +75,6 @@ final class CoreConfig {
         config.bond = boolProperty(p, "bond", config.bond);
         config.kcpFlags = p.getProperty("kcpFlags", config.kcpFlags);
         config.udpTransport = boolProperty(p, "udpTransport", config.udpTransport);
-        config.manualCaptcha = boolProperty(p, "manualCaptcha", config.manualCaptcha);
-        config.advancedCaptcha = boolProperty(p, "advancedCaptcha", config.advancedCaptcha);
         config.debug = boolProperty(p, "debug", config.debug);
         config.routes = boolProperty(p, "routes", config.routes);
         config.dnsMode = p.getProperty("dnsMode", config.dnsMode);
@@ -114,8 +112,6 @@ final class CoreConfig {
         p.setProperty("bond", Boolean.toString(bond));
         p.setProperty("kcpFlags", kcpFlags);
         p.setProperty("udpTransport", Boolean.toString(udpTransport));
-        p.setProperty("manualCaptcha", Boolean.toString(manualCaptcha));
-        p.setProperty("advancedCaptcha", Boolean.toString(advancedCaptcha));
         p.setProperty("debug", Boolean.toString(debug));
         p.setProperty("routes", Boolean.toString(routes));
         p.setProperty("dnsMode", dnsMode);
@@ -164,9 +160,8 @@ final class CoreConfig {
             addPair(command, "-obf-key", obfKey);
             if (obfTimingMs > 0) addPair(command, "-obf-timing", obfTimingMs + "ms");
         }
-        if (vk && manualCaptcha) command.add("-manual-captcha");
-        // С ручной капчей ядро не решает её автоматически, и продвинутый режим ни на что не влияет.
-        if (vk && advancedCaptcha && !manualCaptcha) command.add("-advanced-captcha");
+        // Ядро v5 входит в VK только под аккаунтом и обновляет этот файл при ротации кук.
+        if (vk) addPair(command, "-vk-cookies-file", vkSessionFile);
         if (vk && !"desktop".equals(platform)) addPair(command, "-platform", platform);
         if (debug) command.add("-debug");
         String dns = normalizeList(dnsServers);
@@ -201,6 +196,9 @@ final class CoreConfig {
             return "Укажите хотя бы одну ссылку звонка VK (-links).";
         }
         if (!isHostPort(listen.trim())) return "Адрес listen должен быть в формате host:port.";
+        if ("vk".equals(provider) && !VkSession.exists(Path.of(vkSessionFile))) {
+            return "Для VK нужна сессия аккаунта VK: нажмите «Log in to VK».";
+        }
         if (!"none".equals(obfProfile) && !obfKey.matches("^[0-9a-fA-F]{64}$")) {
             return "Obfuscation key должен быть 64 hex символа.";
         }

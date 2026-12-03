@@ -2,8 +2,9 @@
 
 Small Windows desktop MVP for running the FreeTurn client core.
 
-Requires FreeTurn core v4.2.1 (`hackdiaz-dev/free-turn-proxy`); `Advanced captcha`
-needs core v4.2.0 or newer. The server must
+Requires FreeTurn core v5.0.0 (`hackdiaz-dev/free-turn-proxy`). Older cores do
+not know `-vk-cookies-file`, and their anonymous VK sign-in no longer works: VK
+answers `anonymous calls are disabled`. The server must
 run core v4.0.0 or newer: older servers do not acknowledge the Client ID and the
 client stops with `server did not acknowledge client ID`.
 
@@ -18,8 +19,9 @@ Features:
 - exports WireGuard config for external WireGuard/Amnezia clients;
 - rewrites the first `[Peer] Endpoint` to the local FreeTurn listener;
 - stores settings in `%APPDATA%\FreeTurnLite\config.properties`;
-- shows core stdout/stderr logs and captures captcha URLs;
-- turns on advanced captcha solving (`-advanced-captcha`);
+- signs in to VK in a separate browser window and keeps the VK session for the
+  core (`-vk-cookies-file`);
+- shows core stdout/stderr logs;
 - checks GitHub for a newer FreeTurnLite release.
 
 ## Updates
@@ -77,16 +79,29 @@ The app also searches for the core in:
 - `FreeTurnLite\free-turn-proxy.exe`
 - `FreeTurnLite\app\free-turn-proxy.exe`
 
-## Advanced Captcha
+## VK Session
 
-With `Advanced captcha` on, the automatic VK captcha solver takes the
-proof-of-work from a real browser instead of computing it itself. The core
-opens the captcha page in the default browser through its local proxy, waits
-up to 30 seconds for the page to finish the proof-of-work and uses it together
-with the browser's User-Agent and client hints. If the browser gives nothing
-usable, the core falls back to the usual automatic solver. The option does
-nothing with `Manual captcha`, so the window disables it then. Cores older
-than v4.2.0 do not know `-advanced-captcha` and exit at start when it is on.
+Since December 2026 VK refuses anonymous calls, so core v5 takes TURN relays
+on behalf of a signed-in VK account. Captcha is gone with it, and so are the
+`Manual captcha` and `Advanced captcha` options.
+
+`Log in to VK…` opens Chrome (or Edge when Chrome is not installed) in a new
+window with its own temporary profile, not your usual one, at
+`https://id.vk.ru/account/`. Sign in there as usual. Once the `remixsid` cookie
+appears, FreeTurnLite reads the VK cookies of that profile through the
+browser's DevTools port (bound to `127.0.0.1` for the length of the sign-in),
+closes the window and deletes the temporary profile. Closing the window or
+`Cancel login` stops the sign-in.
+
+The session is saved to `%APPDATA%\FreeTurnLite\vk_session.json` and passed to
+the core with `-vk-cookies-file`; the core updates that file when VK rotates
+the cookies. It is the key to your VK account: do not share it. `Forget`
+deletes it. Without Chrome or Edge, sign in to `vk.ru` in any browser, copy
+the `Cookie` request header from its developer tools and use
+`Paste cookies…`.
+
+When VK rejects the session, the core stops with `VK_SESSION_EXPIRED`: sign in
+again and restart the core.
 
 ## WireGuard / Amnezia
 

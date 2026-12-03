@@ -41,7 +41,6 @@ final class FreeturnUri {
         String dnsMode = values.getOrDefault("dns", "");
         if (!dnsMode.isBlank()) config.dnsMode = dnsMode;
         config.dnsServers = values.getOrDefault("dnss", "");
-        config.manualCaptcha = "true".equalsIgnoreCase(values.getOrDefault("mcap", "false"));
         String name = values.getOrDefault("name", "");
         if (!name.isBlank()) config.wireGuardName = sanitizeTunnelName(name);
         String wg = values.getOrDefault("wg", "");

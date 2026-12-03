@@ -36,14 +36,16 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.security.SecureRandom;
 import java.util.HexFormat;
 import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 final class FreeTurnLiteFrame extends JFrame {
-    private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+");
+    private static final DateTimeFormatter SESSION_TIME = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm");
 
     private final CoreProcessRunner runner = new CoreProcessRunner();
 
@@ -61,8 +63,6 @@ final class FreeTurnLiteFrame extends JFrame {
     private final JCheckBox bond = new JCheckBox("Bonding (-bond)");
     private final JCheckBox udpTransport = new JCheckBox("UDP TURN transport");
     private final JTextField kcpFlags = new JTextField();
-    private final JCheckBox manualCaptcha = new JCheckBox("Manual captcha");
-    private final JCheckBox advancedCaptcha = new JCheckBox("Advanced captcha");
     private final JCheckBox debug = new JCheckBox("Debug log");
     private final JCheckBox routes = new JCheckBox("Exclude TURN from VPN (-routes, needs admin)");
     private final JComboBox<String> dnsMode = new JComboBox<>(new String[]{"auto", "plain", "doh"});
@@ -82,10 +82,16 @@ final class FreeTurnLiteFrame extends JFrame {
     private final JButton start = new JButton("Start");
     private final JButton stop = new JButton("Stop");
     private final JButton save = new JButton("Save");
-    private final JButton openCaptcha = new JButton("Open captcha");
+    private final JLabel vkSessionStatus = new JLabel();
+    private final JButton vkLogin = new JButton("Log in to VK…");
+    private final JButton vkPaste = new JButton("Paste cookies…");
+    private final JButton vkForget = new JButton("Forget");
     private final JCheckBox checkUpdatesAtStartup = new JCheckBox("Check at startup");
     private final JButton checkUpdates = new JButton("Check for updates");
-    private String latestUrl = "";
+    private volatile boolean vkLoginCancelled;
+    private Thread vkLoginWorker;
+    private boolean vkLoginRunning;
+    private boolean vkSessionHintShown;
     private UpdateChecker.Release availableUpdate;
     private boolean checkingUpdates;
 
@@ -175,6 +181,19 @@ final class FreeTurnLiteFrame extends JFrame {
         addField(panel, c, row++, subUrl);
         addLabel(panel, c, row, "VK links (-links)");
         addField(panel, c, row++, new JScrollPane(links));
+        addLabel(panel, c, row, "VK session");
+        JPanel sessionRow = new JPanel(new BorderLayout(8, 0));
+        sessionRow.add(vkSessionStatus, BorderLayout.CENTER);
+        JPanel sessionButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        vkLogin.setToolTipText("<html>Открывает Chrome или Edge с отдельным временным профилем.<br>"
+                + "После входа в VK куки сессии сохраняются для ядра, браузер закрывается,<br>"
+                + "а временный профиль удаляется. Ваш обычный профиль браузера не используется.</html>");
+        vkPaste.setToolTipText("Вставить строку заголовка Cookie с vk.ru вручную");
+        sessionButtons.add(vkLogin);
+        sessionButtons.add(vkPaste);
+        sessionButtons.add(vkForget);
+        sessionRow.add(sessionButtons, BorderLayout.EAST);
+        addField(panel, c, row++, sessionRow);
         addLabel(panel, c, row, "Listen");
         addField(panel, c, row++, listen);
 
@@ -236,12 +255,6 @@ final class FreeTurnLiteFrame extends JFrame {
 
         addLabel(panel, c, row, "Flags");
         JPanel flagRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        flagRow.add(manualCaptcha);
-        advancedCaptcha.setToolTipText("<html>Автоматическая капча берёт PoW из настоящего браузера:<br>"
-                + "ядро открывает страницу проверки в браузере по умолчанию.<br>"
-                + "Если не вышло, используется обычное авторешение.<br>"
-                + "Не действует вместе с ручной капчей.</html>");
-        flagRow.add(advancedCaptcha);
         flagRow.add(debug);
         flagRow.add(routes);
         addField(panel, c, row++, flagRow);
@@ -292,8 +305,6 @@ final class FreeTurnLiteFrame extends JFrame {
         copyWireGuard.addActionListener(e -> copyWireGuardConfig());
         saveWireGuard.addActionListener(e -> saveWireGuardConfig());
         clear.addActionListener(e -> log.setText(""));
-        openCaptcha.setEnabled(false);
-        buttons.add(openCaptcha);
         buttons.add(copyWireGuard);
         buttons.add(saveWireGuard);
         buttons.add(clear);
@@ -312,7 +323,15 @@ final class FreeTurnLiteFrame extends JFrame {
             runner.stop();
             refreshRunningState();
         });
-        openCaptcha.addActionListener(e -> openUrl(latestUrl));
+        vkLogin.addActionListener(e -> {
+            if (vkLoginRunning) {
+                vkLoginCancelled = true;
+            } else {
+                loginToVk();
+            }
+        });
+        vkPaste.addActionListener(e -> pasteVkCookies());
+        vkForget.addActionListener(e -> forgetVkSession());
         checkUpdates.addActionListener(e -> {
             if (availableUpdate != null) {
                 offerUpdate(availableUpdate);
@@ -323,7 +342,6 @@ final class FreeTurnLiteFrame extends JFrame {
         checkUpdatesAtStartup.addActionListener(e -> saveCheckUpdatesSetting());
         useRawArgs.addActionListener(e -> updateRawMode());
         tcpMode.addActionListener(e -> updateRawMode());
-        manualCaptcha.addActionListener(e -> updateRawMode());
         provider.addActionListener(e -> {
             // 0 оставляет число потоков ядру: для direct это 1.
             if (isDirect()) threads.setValue(0);
@@ -344,6 +362,7 @@ final class FreeTurnLiteFrame extends JFrame {
                     if (choice != JOptionPane.YES_OPTION) return;
                 }
                 dispose();
+                stopVkLogin();
                 runner.shutdown();
                 System.exit(0);
             }
@@ -421,8 +440,6 @@ final class FreeTurnLiteFrame extends JFrame {
         bond.setSelected(config.bond);
         udpTransport.setSelected(config.udpTransport);
         kcpFlags.setText(config.kcpFlags);
-        manualCaptcha.setSelected(config.manualCaptcha);
-        advancedCaptcha.setSelected(config.advancedCaptcha);
         debug.setSelected(config.debug);
         routes.setSelected(config.routes);
         dnsMode.setSelectedItem(config.dnsMode);
@@ -454,8 +471,6 @@ final class FreeTurnLiteFrame extends JFrame {
         config.bond = bond.isSelected();
         config.udpTransport = udpTransport.isSelected();
         config.kcpFlags = kcpFlags.getText();
-        config.manualCaptcha = manualCaptcha.isSelected();
-        config.advancedCaptcha = advancedCaptcha.isSelected();
         config.debug = debug.isSelected();
         config.routes = routes.isSelected();
         config.dnsMode = selected(dnsMode);
@@ -500,7 +515,7 @@ final class FreeTurnLiteFrame extends JFrame {
             public void onLine(String line) {
                 SwingUtilities.invokeLater(() -> {
                     appendLog(line);
-                    maybeCaptureUrl(line);
+                    maybeHintVkSession(line);
                 });
             }
 
@@ -544,8 +559,7 @@ final class FreeTurnLiteFrame extends JFrame {
         bond.setEnabled(!raw && tcpMode.isSelected());
         kcpFlags.setEnabled(!raw && tcpMode.isSelected());
         udpTransport.setEnabled(vkOptions);
-        manualCaptcha.setEnabled(vkOptions);
-        advancedCaptcha.setEnabled(vkOptions && !manualCaptcha.isSelected());
+        refreshVkSession(vkOptions);
         debug.setEnabled(!raw);
         routes.setEnabled(!raw);
         dnsMode.setEnabled(!raw);
@@ -615,15 +629,143 @@ final class FreeTurnLiteFrame extends JFrame {
         log.setCaretPosition(log.getDocument().getLength());
     }
 
-    private void maybeCaptureUrl(String line) {
-        Matcher matcher = URL_PATTERN.matcher(line);
-        if (matcher.find()) {
-            latestUrl = matcher.group();
-            while (latestUrl.endsWith(".") || latestUrl.endsWith(",") || latestUrl.endsWith(")")) {
-                latestUrl = latestUrl.substring(0, latestUrl.length() - 1);
+    private void refreshVkSession(boolean vkOptions) {
+        boolean exists = VkSession.exists(VkSession.FILE);
+        String text;
+        if (vkLoginRunning) {
+            text = "Идёт вход в VK в окне браузера…";
+        } else if (exists) {
+            text = "Сохранена" + sessionTime();
+        } else {
+            text = "Нет: войдите в VK, без сессии VK-провайдер не запустится";
+        }
+        vkSessionStatus.setText(text);
+        vkSessionStatus.setToolTipText(VkSession.FILE.toString());
+        vkLogin.setText(vkLoginRunning ? "Cancel login" : "Log in to VK…");
+        vkLogin.setEnabled(vkOptions || vkLoginRunning);
+        vkPaste.setEnabled(vkOptions && !vkLoginRunning);
+        vkForget.setEnabled(vkOptions && !vkLoginRunning && exists);
+    }
+
+    private static String sessionTime() {
+        try {
+            FileTime modified = Files.getLastModifiedTime(VkSession.FILE);
+            return ", обновлена " + SESSION_TIME.format(modified.toInstant().atZone(ZoneId.systemDefault()));
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private void loginToVk() {
+        Optional<Path> browser = VkBrowserLogin.findBrowser();
+        if (browser.isEmpty()) {
+            showError("Не найден Chrome или Edge. Войдите в VK в любом браузере и вставьте куки через «Paste cookies…».");
+            return;
+        }
+        vkLoginRunning = true;
+        vkLoginCancelled = false;
+        updateRawMode();
+        Path profile = CoreConfig.CONFIG_DIR.resolve("vk-login-profile");
+        Thread worker = new Thread(() -> {
+            String result;
+            boolean saved = false;
+            try {
+                VkSession.Data data = VkBrowserLogin.login(browser.get(), profile, () -> vkLoginCancelled,
+                        message -> SwingUtilities.invokeLater(() -> appendLog(message)));
+                VkSession.write(VkSession.FILE, data);
+                saved = true;
+                result = "Сессия VK сохранена: " + VkSession.FILE;
+            } catch (VkBrowserLogin.CancelledException e) {
+                result = e.getMessage();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                result = "Вход в VK прерван.";
+            } catch (Exception e) {
+                result = "Не удалось войти в VK: " + e.getMessage();
             }
-            openCaptcha.setEnabled(true);
-            openCaptcha.setToolTipText(latestUrl);
+            String message = result;
+            boolean success = saved;
+            SwingUtilities.invokeLater(() -> finishVkLogin(message, success));
+        }, "freeturn-vk-login");
+        worker.setDaemon(true);
+        vkLoginWorker = worker;
+        worker.start();
+    }
+
+    // Иначе System.exit оставит открытым окно браузера и его временный профиль.
+    private void stopVkLogin() {
+        Thread worker = vkLoginWorker;
+        if (worker == null || !worker.isAlive()) return;
+        vkLoginCancelled = true;
+        try {
+            worker.join(20_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void finishVkLogin(String message, boolean saved) {
+        vkLoginRunning = false;
+        appendLog(message);
+        if (saved) {
+            vkSessionHintShown = false;
+            if (runner.isRunning()) appendLog("Перезапустите ядро, чтобы оно взяло новую сессию VK.");
+        }
+        updateRawMode();
+    }
+
+    private void pasteVkCookies() {
+        JTextArea input = new JTextArea(6, 60);
+        input.setLineWrap(true);
+        int choice = JOptionPane.showConfirmDialog(this,
+                new Object[]{
+                        "Строка заголовка Cookie с vk.ru из браузера, где вы вошли в VK:",
+                        new JScrollPane(input)
+                },
+                "VK cookies", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) return;
+        String header = VkSession.parsePasted(input.getText());
+        if (header.isEmpty()) {
+            showError("В строке нет кук вида name=value.");
+            return;
+        }
+        if (!VkSession.hasLogin(header)) {
+            int confirm = JOptionPane.showConfirmDialog(this,
+                    "В куках нет " + VkSession.LOGIN_COOKIE + ": похоже, это не сессия вошедшего аккаунта. Всё равно сохранить?",
+                    "VK cookies", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (confirm != JOptionPane.YES_OPTION) return;
+        }
+        try {
+            VkSession.write(VkSession.FILE, new VkSession.Data(header, ""));
+            appendLog("Сессия VK сохранена: " + VkSession.FILE);
+            vkSessionHintShown = false;
+        } catch (IOException e) {
+            showError("Не удалось сохранить сессию VK: " + e.getMessage());
+        }
+        updateRawMode();
+    }
+
+    private void forgetVkSession() {
+        int choice = JOptionPane.showConfirmDialog(this,
+                "Удалить сохранённую сессию VK? Для VK-провайдера понадобится войти заново.",
+                "FreeTurnLite", JOptionPane.YES_NO_OPTION);
+        if (choice != JOptionPane.YES_OPTION) return;
+        try {
+            Files.deleteIfExists(VkSession.FILE);
+            appendLog("Сессия VK удалена.");
+        } catch (IOException e) {
+            showError("Не удалось удалить сессию VK: " + e.getMessage());
+        }
+        updateRawMode();
+    }
+
+    // Ядро пишет VK_SESSION_EXPIRED/VK_SESSION_REQUIRED, когда куки устарели или отклонены.
+    private void maybeHintVkSession(String line) {
+        if (vkSessionHintShown) return;
+        if (line.contains("VK_SESSION_EXPIRED") || line.contains("VK_SESSION_REQUIRED")
+                || line.contains("сессия VK истекла") || line.contains("сессия VK не найдена")) {
+            vkSessionHintShown = true;
+            appendLog("Сессия VK не принята: войдите заново кнопкой «Log in to VK…» и перезапустите ядро.");
         }
     }
 

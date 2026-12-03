@@ -1,6 +1,8 @@
 package com.freeturn.lite;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -44,6 +46,56 @@ final class JsonCursor {
         cursor.skipWhitespace();
         require(cursor.isAtEnd(), "unexpected trailing data");
         return result;
+    }
+
+    /** Элементы массива верхнего уровня в том же виде, что и значения parseObject. */
+    static List<String> parseArray(String json) {
+        JsonCursor cursor = new JsonCursor(json);
+        List<String> result = new ArrayList<>();
+        cursor.skipWhitespace();
+        cursor.expect('[');
+        cursor.skipWhitespace();
+        if (cursor.peek(']')) {
+            cursor.expect(']');
+        } else {
+            while (true) {
+                cursor.skipWhitespace();
+                result.add(cursor.readValueAsString());
+                cursor.skipWhitespace();
+                if (cursor.peek(',')) {
+                    cursor.expect(',');
+                    continue;
+                }
+                cursor.expect(']');
+                break;
+            }
+        }
+        cursor.skipWhitespace();
+        require(cursor.isAtEnd(), "unexpected trailing data");
+        return result;
+    }
+
+    /** Строка в кавычках JSON с экранированием. */
+    static String quote(String value) {
+        StringBuilder builder = new StringBuilder("\"");
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            switch (ch) {
+                case '"' -> builder.append("\\\"");
+                case '\\' -> builder.append("\\\\");
+                case '\n' -> builder.append("\\n");
+                case '\r' -> builder.append("\\r");
+                case '\t' -> builder.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        builder.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        builder.append(ch);
+                    }
+                }
+            }
+        }
+        return builder.append('"').toString();
     }
 
     private boolean isAtEnd() {
