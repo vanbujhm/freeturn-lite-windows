@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 final class CoreConfigTest {
     private static final String KEY = "ab".repeat(32);
     private static final Path SESSION = createSessionFile();
+    private static final String INVITE = "https://calls.myteam.mail.ru/join/Test_Code-1";
     private static final String KCP_JSON = "{\"nodelay\":1,\"interval\":40,\"resend\":2,\"nc\":1,"
             + "\"sndwnd\":256,\"rcvwnd\":128,\"mtu\":1200,\"acknodelay\":false}";
 
@@ -37,6 +38,9 @@ final class CoreConfigTest {
         run("vk needs session", CoreConfigTest::vkNeedsSession);
         run("old captcha settings are dropped", CoreConfigTest::oldCaptchaSettingsAreDropped);
         run("direct command omits vk flags", CoreConfigTest::directCommandOmitsVkFlags);
+        run("workspace link switches provider", CoreConfigTest::workspaceLinkSwitchesProvider);
+        run("workspace does not need vk session", CoreConfigTest::workspaceDoesNotNeedVkSession);
+        run("workspace rejects mixed and bad links", CoreConfigTest::workspaceRejectsMixedAndBadLinks);
         run("timing needs obfuscation", CoreConfigTest::timingNeedsObfuscation);
         run("kcp flags need tcp mode", CoreConfigTest::kcpFlagsNeedTcpMode);
         run("direct does not need links", CoreConfigTest::directDoesNotNeedLinks);
@@ -46,6 +50,7 @@ final class CoreConfigTest {
         run("saved config restores new fields", CoreConfigTest::savedConfigRestoresNewFields);
         if (args.length > 0) {
             run("core accepts every generated flag", () -> coreAcceptsEveryFlag(args[0]));
+            run("core accepts workspace command", () -> coreAcceptsWorkspace(args[0]));
             run("core without vk session stops with a hint", () -> coreWithoutSessionStops(args[0]));
             run("stop lets core finish cleanly", () -> stopLetsCoreFinishCleanly(args[0]));
         }
@@ -169,6 +174,49 @@ final class CoreConfigTest {
         }
     }
 
+    private static void workspaceLinkSwitchesProvider() {
+        CoreConfig config = workspaceConfig();
+        config.provider = "vk";
+        config.platform = "mobile";
+        config.udpTransport = true;
+        List<String> command = config.command();
+        assertEquals("workspace", valueOf(command, "-provider"));
+        assertEquals(INVITE, valueOf(command, "-links"));
+        assertEquals("udp", valueOf(command, "-transport"));
+        for (String flag : List.of("-streams-per-cred", "-platform", "-vk-cookies-file")) {
+            assertTrue(!command.contains(flag), flag + " is VK Calls only");
+        }
+        config.provider = "workspace";
+        assertEquals("workspace", valueOf(config.command(), "-provider"));
+    }
+
+    private static void workspaceDoesNotNeedVkSession() {
+        CoreConfig config = workspaceConfig();
+        config.vkSessionFile = SESSION.resolveSibling("missing-vk-session.json").toString();
+        assertEquals("", config.validate());
+        config.provider = "vk";
+        assertEquals("", config.validate());
+    }
+
+    private static void workspaceRejectsMixedAndBadLinks() {
+        CoreConfig config = workspaceConfig();
+        config.provider = "vk";
+        config.links = INVITE + "\nhttps://vk.ru/call/join/a";
+        assertTrue(config.validate().contains("нельзя смешивать"), "mixed links, got: " + config.validate());
+        config.provider = "workspace";
+        config.links = "https://vk.ru/call/join/a";
+        assertTrue(config.validate().contains("нельзя смешивать"), "vk link for workspace, got: " + config.validate());
+        config.links = "";
+        assertTrue(config.validate().contains(CoreConfig.WORKSPACE_HOST), "no links, got: " + config.validate());
+        for (String bad : List.of("https://calls.myteam.mail.ru/join/", "https://calls.myteam.mail.ru/join/a.b",
+                "https://calls.myteam.mail.ru:8443/join/abc", "https://calls.myteam.mail.ru/call/abc")) {
+            config.links = bad;
+            assertTrue(config.validate().contains("Неверная"), bad + " must be rejected, got: " + config.validate());
+        }
+        config.links = "http://calls.myteam.mail.ru/join/abc";
+        assertTrue(!config.validate().isEmpty(), "plain http must be rejected");
+    }
+
     private static void timingNeedsObfuscation() {
         CoreConfig config = vkConfig();
         config.obfTimingMs = 20;
@@ -254,6 +302,14 @@ final class CoreConfigTest {
         assertCoreParses(config);
     }
 
+    private static void coreAcceptsWorkspace(String corePath) throws Exception {
+        CoreConfig config = workspaceConfig();
+        config.corePath = corePath;
+        config.udpTransport = true;
+        config.clientId = "test-client";
+        assertCoreParses(config);
+    }
+
     // Без сессии ядро v5 не должно молча висеть: оно завершается и объясняет, что нужно.
     private static void coreWithoutSessionStops(String corePath) throws Exception {
         CoreConfig config = vkConfig();
@@ -330,6 +386,13 @@ final class CoreConfigTest {
         config.corePath = "core.exe";
         config.peer = "1.2.3.4:56000";
         config.links = "https://vk.ru/call/join/a\nhttps://vk.ru/call/join/b";
+        return config;
+    }
+
+    private static CoreConfig workspaceConfig() {
+        CoreConfig config = vkConfig();
+        config.provider = "workspace";
+        config.links = INVITE;
         return config;
     }
 

@@ -96,6 +96,39 @@ final class VkSession {
     static String parsePasted(String raw) {
         String text = raw == null ? "" : raw.trim();
         if (text.regionMatches(true, 0, "Cookie:", 0, 7)) text = text.substring(7);
+        return join(pairs(text));
+    }
+
+    /** Сессия из файла: JSON {"cookies","ua"} (его пишут клиент и ядро) или голая строка Cookie. */
+    static Data read(Path file) throws IOException {
+        String text = Files.readString(file, StandardCharsets.UTF_8).trim();
+        if (!text.startsWith("{")) return new Data(parsePasted(text), "");
+        try {
+            Map<String, String> json = JsonCursor.parseObject(text);
+            String ua = json.getOrDefault("ua", "").trim();
+            return new Data(parsePasted(json.getOrDefault("cookies", "")), ua.contains("\n") ? "" : ua);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("файл сессии VK повреждён: " + e.getMessage());
+        }
+    }
+
+    /** Подмешивает Set-Cookie ответа VK в заголовок Cookie: так же ротирует куки и ядро. */
+    static String mergeSetCookies(String header, List<String> setCookies) {
+        Map<String, String> merged = pairs(header);
+        for (String setCookie : setCookies) {
+            String pair = setCookie.split(";", 2)[0];
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String name = pair.substring(0, eq).trim();
+            String value = pair.substring(eq + 1).trim();
+            if (name.isEmpty() || name.contains(" ")) continue;
+            merged.remove(name);
+            if (usable(name, value)) merged.put(name, value);
+        }
+        return join(merged);
+    }
+
+    private static Map<String, String> pairs(String text) {
         Map<String, String> pairs = new LinkedHashMap<>();
         for (String part : text.split("[;\\r\\n]+")) {
             int eq = part.indexOf('=');
@@ -105,6 +138,10 @@ final class VkSession {
             if (name.isEmpty() || name.contains(" ") || !usable(name, value)) continue;
             pairs.put(name, value);
         }
+        return pairs;
+    }
+
+    private static String join(Map<String, String> pairs) {
         StringBuilder header = new StringBuilder();
         pairs.forEach((name, value) -> {
             if (header.length() > 0) header.append("; ");

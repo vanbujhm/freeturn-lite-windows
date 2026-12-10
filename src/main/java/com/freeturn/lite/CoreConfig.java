@@ -3,11 +3,13 @@ package com.freeturn.lite;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.regex.Pattern;
 
 final class CoreConfig {
     static final Path CONFIG_DIR = Path.of(
@@ -15,6 +17,9 @@ final class CoreConfig {
             "FreeTurnLite"
     );
     static final Path CONFIG_FILE = CONFIG_DIR.resolve("config.properties");
+    static final String WORKSPACE = "workspace";
+    static final String WORKSPACE_HOST = "calls.myteam.mail.ru";
+    private static final Pattern INVITE_CODE = Pattern.compile("[A-Za-z0-9_-]+");
 
     String corePath = defaultCorePath();
     String peer = "";
@@ -43,6 +48,9 @@ final class CoreConfig {
     String wireGuardName = "freeturn-wg";
     int wireGuardMtu = 1280;
     boolean checkUpdates = true;
+    // 0 - брать ссылки из Call links; 1..12 - создавать столько новых звонков VK при каждом запуске.
+    int vkCallCount = 0;
+    boolean vkCallsAccepted = false;
     // Не сохраняется: сессия всегда в VkSession.FILE, тесты подставляют свой файл.
     String vkSessionFile = VkSession.FILE.toString();
 
@@ -89,6 +97,9 @@ final class CoreConfig {
         config.wireGuardName = p.getProperty("wireGuardName", config.wireGuardName);
         config.wireGuardMtu = intProperty(p, "wireGuardMtu", config.wireGuardMtu);
         config.checkUpdates = boolProperty(p, "checkUpdates", config.checkUpdates);
+        config.vkCallCount = Math.max(0, Math.min(VkCalls.MAX_CALLS,
+                intProperty(p, "vkCallCount", config.vkCallCount)));
+        config.vkCallsAccepted = boolProperty(p, "vkCallsAccepted", config.vkCallsAccepted);
         return config;
     }
 
@@ -126,6 +137,8 @@ final class CoreConfig {
         p.setProperty("wireGuardName", wireGuardName);
         p.setProperty("wireGuardMtu", Integer.toString(wireGuardMtu));
         p.setProperty("checkUpdates", Boolean.toString(checkUpdates));
+        p.setProperty("vkCallCount", Integer.toString(vkCallCount));
+        p.setProperty("vkCallsAccepted", Boolean.toString(vkCallsAccepted));
         try (OutputStream output = Files.newOutputStream(file)) {
             p.store(output, "FreeTurnLite for Windows");
         }
@@ -139,11 +152,13 @@ final class CoreConfig {
             return command;
         }
 
-        boolean vk = "vk".equals(provider);
+        String effective = effectiveProvider(provider, links);
+        boolean relay = !"direct".equals(effective);
+        boolean vk = "vk".equals(effective);
         addPair(command, "-sub", subUrl);
         addPair(command, "-peer", peer);
-        addPair(command, "-provider", provider);
-        if (vk) addPair(command, "-links", normalizeList(links));
+        addPair(command, "-provider", effective);
+        if (relay) addPair(command, "-links", normalizeList(links));
         addPair(command, "-listen", listen);
         if (threads > 0) addPair(command, "-n", Integer.toString(threads));
         if (vk && streamsPerCred > 0) {
@@ -154,7 +169,7 @@ final class CoreConfig {
             if (bond) command.add("-bond");
             command.addAll(splitCommandLine(kcpFlags));
         }
-        if (vk && udpTransport) addPair(command, "-transport", "udp");
+        if (relay && udpTransport) addPair(command, "-transport", "udp");
         if (!"none".equals(obfProfile)) {
             addPair(command, "-obf-profile", obfProfile);
             addPair(command, "-obf-key", obfKey);
@@ -191,12 +206,25 @@ final class CoreConfig {
         if (corePath.trim().isEmpty()) return "Укажите путь к free-turn-proxy.exe.";
         if (useRawArgs) return rawArgs.trim().isEmpty() ? "Raw arguments пусты." : "";
         boolean subscription = !subUrl.trim().isEmpty();
+        String effective = effectiveProvider(provider, links);
+        List<String> linkList = linkList(links);
         if (!subscription && peer.trim().isEmpty()) return "Укажите сервер FreeTurn (-peer).";
-        if (!subscription && "vk".equals(provider) && normalizeList(links).isEmpty()) {
-            return "Укажите хотя бы одну ссылку звонка VK (-links).";
+        if (!subscription && !"direct".equals(effective) && linkList.isEmpty() && !createsVkCalls()) {
+            return WORKSPACE.equals(effective)
+                    ? "Укажите гостевую ссылку VK WorkSpace (https://" + WORKSPACE_HOST + "/join/...)."
+                    : "Укажите хотя бы одну ссылку звонка VK (-links).";
+        }
+        if (WORKSPACE.equals(effective)) {
+            for (String link : linkList) {
+                if (!isWorkspaceLink(link)) {
+                    return "Ссылки VK Calls и VK WorkSpace нельзя смешивать: для WorkSpace нужны только ссылки https://"
+                            + WORKSPACE_HOST + "/join/...";
+                }
+                if (!isWorkspaceInvite(link)) return "Неверная гостевая ссылка VK WorkSpace: " + link;
+            }
         }
         if (!isHostPort(listen.trim())) return "Адрес listen должен быть в формате host:port.";
-        if ("vk".equals(provider) && !VkSession.exists(Path.of(vkSessionFile))) {
+        if ("vk".equals(effective) && !VkSession.exists(Path.of(vkSessionFile))) {
             return "Для VK нужна сессия аккаунта VK: нажмите «Log in to VK».";
         }
         if (!"none".equals(obfProfile) && !obfKey.matches("^[0-9a-fA-F]{64}$")) {
@@ -297,6 +325,46 @@ final class CoreConfig {
     private static boolean isSensitiveFlag(String part) {
         return "-links".equals(part) || "-link".equals(part) ||
                 "-obf-key".equals(part) || "-client-id".equals(part) || "-sub".equals(part);
+    }
+
+    /** Перед запуском клиент создаст vkCallCount новых звонков VK и подставит их вместо Call links. */
+    boolean createsVkCalls() {
+        return !useRawArgs && vkCallCount > 0 && "vk".equals(effectiveProvider(provider, links));
+    }
+
+    // Ядро 5.1 само переключает vk на workspace, если среди ссылок есть гостевая ссылка VK WorkSpace.
+    static String effectiveProvider(String provider, String links) {
+        if ("vk".equals(provider) && linkList(links).stream().anyMatch(CoreConfig::isWorkspaceLink)) {
+            return WORKSPACE;
+        }
+        return provider;
+    }
+
+    static boolean isWorkspaceLink(String link) {
+        try {
+            URI uri = new URI(link.trim());
+            return "https".equals(uri.getScheme()) && WORKSPACE_HOST.equalsIgnoreCase(uri.getHost());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // Те же правила, что у workspace.InviteCode в ядре: https://calls.myteam.mail.ru/join/<code>.
+    static boolean isWorkspaceInvite(String link) {
+        try {
+            URI uri = new URI(link.trim());
+            String path = uri.getRawPath();
+            return isWorkspaceLink(link) && uri.getRawUserInfo() == null && uri.getPort() == -1
+                    && path != null && path.startsWith("/join/")
+                    && INVITE_CODE.matcher(path.substring("/join/".length())).matches();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static List<String> linkList(String value) {
+        String normalized = normalizeList(value);
+        return normalized.isEmpty() ? List.of() : List.of(normalized.split(","));
     }
 
     private static String normalizeList(String value) {

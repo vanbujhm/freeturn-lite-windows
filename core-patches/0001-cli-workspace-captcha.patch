@@ -1,0 +1,43 @@
+diff --git a/cmd/client/main.go b/cmd/client/main.go
+index aebd8c0..3923063 100644
+--- a/cmd/client/main.go
++++ b/cmd/client/main.go
+@@ -6,9 +6,12 @@ import (
+ 	"flag"
+ 	"fmt"
+ 	"log"
++	"net"
+ 	"os"
+ 	"strings"
+ 
++	"github.com/samosvalishe/free-turn-proxy/internal/captcha/manual"
++	"github.com/samosvalishe/free-turn-proxy/internal/captchasolver"
+ 	"github.com/samosvalishe/free-turn-proxy/internal/clientid"
+ 	"github.com/samosvalishe/free-turn-proxy/internal/config"
+ 	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+@@ -80,6 +83,11 @@ func main() {
+ 	sess, err := session.New(cfg, session.Deps{
+ 		Logger:    logger,
+ 		VKAccount: vkAccount,
++		// The CLI has no WebView: the WorkSpace captcha page opens in the
++		// default browser through the core's local proxy instead.
++		WorkspaceCaptcha: func(dialer net.Dialer) captchasolver.Solver {
++			return captchasolver.New(dialer, string(cfg.VK.Platform), cfg.ClientID, logger, manual.OpenBrowser, nil)
++		},
+ 	})
+ 	if err != nil {
+ 		logger.Errorf("%v", err)
+diff --git a/internal/captcha/manual/manual.go b/internal/captcha/manual/manual.go
+index cc651bd..332e75f 100644
+--- a/internal/captcha/manual/manual.go
++++ b/internal/captcha/manual/manual.go
+@@ -548,6 +548,9 @@ func CapturePowViaProxyWithPresenter(ctx context.Context, redirectURI string, di
+ 	return solveViaProxy(ctx, redirectURI, dialer, profile, present, true)
+ }
+ 
++// OpenBrowser shows a local captcha page in the default desktop browser.
++func OpenBrowser(url string) { openBrowser(url) }
++
+ // SolveViaProxyWithPresenter передаёт URL вызывающему после запуска сервера.
+ func SolveViaProxyWithPresenter(ctx context.Context, redirectURI string, dialer net.Dialer, profile browserprofile.Profile, present func(string)) (string, error) {
+ 	if present == nil {

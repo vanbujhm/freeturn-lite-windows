@@ -38,6 +38,10 @@ $UpdateExit = $LASTEXITCODE
 & $Javaw "-Dfile.encoding=UTF-8" -cp $ClassesDir com.freeturn.lite.VkSessionTest | Out-Host
 $SessionExit = $LASTEXITCODE
 
+& $Javaw "-Dfile.encoding=UTF-8" -cp $ClassesDir com.freeturn.lite.VkCallsTest | Out-Host
+$CallsExit = $LASTEXITCODE
+
 if ($CoreExit -ne 0) { exit $CoreExit }
 if ($UpdateExit -ne 0) { exit $UpdateExit }
-exit $SessionExit
+if ($SessionExit -ne 0) { exit $SessionExit }
+exit $CallsExit

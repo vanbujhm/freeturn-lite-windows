@@ -2,9 +2,12 @@
 
 Small Windows desktop MVP for running the FreeTurn client core.
 
-Requires FreeTurn core v5.0.0 (`hackdiaz-dev/free-turn-proxy`). Older cores do
-not know `-vk-cookies-file`, and their anonymous VK sign-in no longer works: VK
-answers `anonymous calls are disabled`. The server must
+Requires FreeTurn core v5.1.0 (`hackdiaz-dev/free-turn-proxy`), built with the
+patch from `core-patches` for the WorkSpace captcha (see
+[Core Binary](#core-binary)). Cores before
+v5.0.0 do not know `-vk-cookies-file`, and their anonymous VK sign-in no longer
+works: VK answers `anonymous calls are disabled`. The `workspace` provider needs
+v5.1.0. The server must
 run core v4.0.0 or newer: older servers do not acknowledge the Client ID and the
 client stops with `server did not acknowledge client ID`.
 
@@ -12,7 +15,8 @@ Features:
 
 - imports `freeturn://` share links, including the call link, obfuscation timing
   and KCP profile they carry;
-- connects through VK TURN relays or directly (`-provider direct`);
+- connects through VK Calls TURN relays, VK WorkSpace guest relays
+  (`-provider workspace`) or directly (`-provider direct`);
 - uses subscriptions (`-sub`) instead of a fixed server;
 - starts and stops `free-turn-proxy.exe`, letting it release routes and TURN
   allocations on stop;
@@ -61,17 +65,28 @@ its flags and clean shutdown.
 
 ## Core Binary
 
-Put the Windows FreeTurn client binary here before building:
+The app needs the Windows FreeTurn client binary here before building:
 
 ```text
 freeturn-lite-windows\core\free-turn-proxy.exe
 ```
 
-Or download the pinned release binary, verified against `checksums.txt`:
+Build it from the pinned core release with the patches from `core-patches`
+(needs git and Go; when the installed Go is older than the core's `go.mod`,
+1.27.4 for v5.1.0, the script asks Go for that toolchain):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\freeturn-lite-windows\download-core.ps1
+powershell -ExecutionPolicy Bypass -File .\freeturn-lite-windows\build-core.ps1
 ```
+
+The script clones the core into `core\src`, applies the patches and builds with
+the same flags as the core's release build. The version reads
+`5.1.0+workspace-captcha`. `0001-cli-workspace-captcha.patch` connects the core's
+WorkSpace captcha solver to the command-line client, which the release core
+only does in the Android app (see [VK WorkSpace](#vk-workspace)).
+
+`download-core.ps1` downloads the official release binary, verified against
+`checksums.txt`. It works too, except that a WorkSpace captcha stops it.
 
 The app also searches for the core in:
 
@@ -102,6 +117,40 @@ the `Cookie` request header from its developer tools and use
 
 When VK rejects the session, the core stops with `VK_SESSION_EXPIRED`: sign in
 again and restart the core.
+
+## Several Calls
+
+The core takes TURN relays from every link in `Call links` at once and opens
+`-n` streams per link, so more calls give more streams and more speed. Put
+several links, one per line, into `Call links`: VK Calls links or VK WorkSpace
+guest links, but not both kinds together, because the core rejects mixed links.
+
+`New VK calls` (1 to 12) makes FreeTurnLite create that many new VK calls on
+behalf of the signed-in VK account at every start, the way the Android app 6.2.0
+does: `login.vk.ru/?act=web_token` with the session cookies, then
+`calls.start` for each call. The new links go to the core only: they are not
+saved and are hidden in the log, and `Call links` is not used while the
+setting is on. `0` turns it off. VK may treat creating several calls as
+suspicious activity and restrict the account, so FreeTurnLite asks once
+before turning it on. When VK refuses a call, the core is not started and the
+log says how many calls were created and why.
+
+## VK WorkSpace
+
+Core v5.1.0 can also take TURN relays as a guest of a VK WorkSpace call. Put
+guest links like `https://calls.myteam.mail.ru/join/<code>` into
+`Call links`. Such links switch the `vk` provider to `workspace` on their own,
+or pick `workspace` explicitly. No VK account or VK session is needed, so the
+VK session row, `Platform` and `streams-per-cred` are off for these links.
+VK Calls and WorkSpace links cannot be mixed in one configuration.
+
+When the WorkSpace service asks for a captcha, the patched core opens the captcha
+page in the default browser through its local proxy (`127.0.0.1`), waits up to
+30 seconds for the page to finish its proof-of-work, then confirms the captcha
+itself and retries the join. Usually there is nothing to click; the browser tab
+can be closed afterwards. One captcha page is shown at a time. The official
+release core has no such handler in its command-line client and stops with
+`automatic CAPTCHA handler is unavailable`.
 
 ## WireGuard / Amnezia
 

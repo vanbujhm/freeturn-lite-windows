@@ -18,6 +18,8 @@ import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.WindowConstants;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
 import java.awt.Desktop;
@@ -42,6 +44,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 
 final class FreeTurnLiteFrame extends JFrame {
@@ -55,7 +58,7 @@ final class FreeTurnLiteFrame extends JFrame {
     private final JTextField subUrl = new JTextField();
     private final JTextArea links = new JTextArea(4, 28);
     private final JTextField listen = new JTextField();
-    private final JComboBox<String> provider = new JComboBox<>(new String[]{"vk", "direct"});
+    private final JComboBox<String> provider = new JComboBox<>(new String[]{"vk", CoreConfig.WORKSPACE, "direct"});
     private final JComboBox<String> platform = new JComboBox<>(new String[]{"desktop", "mobile"});
     private final JSpinner threads = new JSpinner(new SpinnerNumberModel(12, 0, 256, 1));
     private final JSpinner streamsPerCred = new JSpinner(new SpinnerNumberModel(12, 0, 256, 1));
@@ -86,6 +89,11 @@ final class FreeTurnLiteFrame extends JFrame {
     private final JButton vkLogin = new JButton("Log in to VK…");
     private final JButton vkPaste = new JButton("Paste cookies…");
     private final JButton vkForget = new JButton("Forget");
+    private final JSpinner vkCalls = new JSpinner(new SpinnerNumberModel(0, 0, VkCalls.MAX_CALLS, 1));
+    private final JLabel vkCallsHint = new JLabel();
+    private boolean vkCallsAccepted;
+    private volatile boolean vkCallsCancelled;
+    private boolean creatingVkCalls;
     private final JCheckBox checkUpdatesAtStartup = new JCheckBox("Check at startup");
     private final JButton checkUpdates = new JButton("Check for updates");
     private volatile boolean vkLoginCancelled;
@@ -179,7 +187,10 @@ final class FreeTurnLiteFrame extends JFrame {
         addField(panel, c, row++, peer);
         addLabel(panel, c, row, "Subscription (-sub)");
         addField(panel, c, row++, subUrl);
-        addLabel(panel, c, row, "VK links (-links)");
+        addLabel(panel, c, row, "Call links (-links)");
+        links.setToolTipText("<html>Ссылки звонков VK Calls (https://vk.ru/call/join/...) или гостевые ссылки<br>"
+                + "VK WorkSpace (https://" + CoreConfig.WORKSPACE_HOST + "/join/...), по одной в строке.<br>"
+                + "Для WorkSpace вход в VK не нужен; смешивать ссылки двух видов нельзя.</html>");
         addField(panel, c, row++, new JScrollPane(links));
         addLabel(panel, c, row, "VK session");
         JPanel sessionRow = new JPanel(new BorderLayout(8, 0));
@@ -194,6 +205,14 @@ final class FreeTurnLiteFrame extends JFrame {
         sessionButtons.add(vkForget);
         sessionRow.add(sessionButtons, BorderLayout.EAST);
         addField(panel, c, row++, sessionRow);
+        addLabel(panel, c, row, "New VK calls");
+        JPanel callsRow = new JPanel(new BorderLayout(8, 0));
+        vkCalls.setToolTipText("<html>0 - брать ссылки из Call links.<br>"
+                + "1-" + VkCalls.MAX_CALLS + " - при каждом запуске создавать столько новых звонков от имени "
+                + "аккаунта VK<br>и тянуть реле из всех сразу: больше звонков - больше потоков и скорость.</html>");
+        callsRow.add(vkCalls, BorderLayout.WEST);
+        callsRow.add(vkCallsHint, BorderLayout.CENTER);
+        addField(panel, c, row++, callsRow);
         addLabel(panel, c, row, "Listen");
         addField(panel, c, row++, listen);
 
@@ -320,8 +339,13 @@ final class FreeTurnLiteFrame extends JFrame {
         start.addActionListener(e -> startCore());
         stop.addActionListener(e -> {
             appendLog("Остановка запрошена пользователем");
+            vkCallsCancelled = true;
             runner.stop();
             refreshRunningState();
+        });
+        vkCalls.addChangeListener(e -> {
+            if ((Integer) vkCalls.getValue() > 0 && !vkCallsAccepted) confirmVkCalls();
+            updateRawMode();
         });
         vkLogin.addActionListener(e -> {
             if (vkLoginRunning) {
@@ -347,6 +371,22 @@ final class FreeTurnLiteFrame extends JFrame {
             if (isDirect()) threads.setValue(0);
             updateRawMode();
         });
+        links.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                updateRawMode();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                updateRawMode();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                updateRawMode();
+            }
+        });
         new Timer(500, e -> refreshRunningState()).start();
 
         addWindowListener(new WindowAdapter() {
@@ -362,6 +402,7 @@ final class FreeTurnLiteFrame extends JFrame {
                     if (choice != JOptionPane.YES_OPTION) return;
                 }
                 dispose();
+                vkCallsCancelled = true;
                 stopVkLogin();
                 runner.shutdown();
                 System.exit(0);
@@ -417,7 +458,7 @@ final class FreeTurnLiteFrame extends JFrame {
             config.save();
             appendLog("freeturn:// imported: peer=" + config.peer + ", listen=" + config.listen);
             if ("vk".equals(config.provider) && config.links.isBlank()) {
-                appendLog("VK call link не входит в эту ссылку, вставьте его в VK links.");
+                appendLog("VK call link не входит в эту ссылку, вставьте его в Call links.");
             }
             if (config.wireGuardConfig.isBlank()) appendLog("WireGuard config не найден в URI, его можно вставить отдельно.");
         } catch (Exception e) {
@@ -453,6 +494,8 @@ final class FreeTurnLiteFrame extends JFrame {
         wireGuardConfig.setText(config.wireGuardConfig);
         wireGuardName.setText(config.wireGuardName);
         wireGuardMtu.setValue(config.wireGuardMtu);
+        vkCallsAccepted = config.vkCallsAccepted;
+        vkCalls.setValue(config.vkCallCount);
         updateRawMode();
     }
 
@@ -485,6 +528,8 @@ final class FreeTurnLiteFrame extends JFrame {
         config.wireGuardName = wireGuardName.getText().trim().isEmpty() ? "freeturn-wg" : wireGuardName.getText().trim();
         config.wireGuardMtu = (Integer) wireGuardMtu.getValue();
         config.checkUpdates = checkUpdatesAtStartup.isSelected();
+        config.vkCallCount = (Integer) vkCalls.getValue();
+        config.vkCallsAccepted = vkCallsAccepted;
         return config;
     }
 
@@ -510,6 +555,86 @@ final class FreeTurnLiteFrame extends JFrame {
             showError("Не удалось сохранить настройки: " + e.getMessage());
             return;
         }
+        if (config.createsVkCalls()) {
+            createVkCallsThenStart(config);
+        } else {
+            launchCore(config);
+        }
+    }
+
+    // Звонки создаются заново при каждом запуске; ссылки идут только ядру и не сохраняются.
+    private void createVkCallsThenStart(CoreConfig config) {
+        int count = config.vkCallCount;
+        creatingVkCalls = true;
+        vkCallsCancelled = false;
+        refreshRunningState();
+        appendLog("VK: создаю звонков: " + count);
+        Thread worker = new Thread(() -> {
+            List<String> created = null;
+            String message;
+            try {
+                VkSession.Data session = VkSession.read(Path.of(config.vkSessionFile));
+                VkCalls.Result result = new VkCalls().create(count, session, () -> vkCallsCancelled,
+                        line -> SwingUtilities.invokeLater(() -> appendLog(line)));
+                if (result.rotatedCookies() != null) {
+                    VkSession.write(Path.of(config.vkSessionFile),
+                            new VkSession.Data(result.rotatedCookies(), session.userAgent()));
+                }
+                created = result.links();
+                message = "VK: получено ссылок " + created.size() + "/" + count + ", запускаю ядро";
+            } catch (VkCalls.Failure e) {
+                message = "VK: получено ссылок " + e.created + "/" + e.requested + ", " + e.getMessage()
+                        + ". Проверьте вход в VK или уменьшите число звонков.";
+            } catch (VkCalls.CancelledException e) {
+                message = e.getMessage();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                message = "Создание звонков VK прервано.";
+            } catch (IOException e) {
+                message = "Не удалось прочитать сессию VK: " + e.getMessage();
+            }
+            List<String> links = created;
+            String text = message;
+            SwingUtilities.invokeLater(() -> finishVkCalls(config, links, text));
+        }, "freeturn-vk-calls");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void finishVkCalls(CoreConfig config, List<String> links, String message) {
+        creatingVkCalls = false;
+        appendLog(message);
+        if (links != null && !vkCallsCancelled) {
+            config.links = String.join("\n", links);
+            config.vkCallCount = 0;
+            launchCore(config);
+        } else if (links == null && !vkCallsCancelled) {
+            showError(message);
+        }
+        refreshRunningState();
+    }
+
+    private void confirmVkCalls() {
+        int choice = JOptionPane.showConfirmDialog(this,
+                "<html><body style='width: 380px'>При каждом запуске FreeTurnLite будет создавать новые звонки "
+                        + "от имени вашего аккаунта VK.<br><br>VK может счесть создание нескольких звонков "
+                        + "подозрительной активностью и ограничить аккаунт. Включайте это на свой страх и риск.</body></html>",
+                "Несколько звонков VK", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice == JOptionPane.OK_OPTION) {
+            vkCallsAccepted = true;
+            try {
+                CoreConfig stored = CoreConfig.load();
+                stored.vkCallsAccepted = true;
+                stored.save();
+            } catch (IOException e) {
+                showError("Не удалось сохранить настройки: " + e.getMessage());
+            }
+        } else {
+            vkCalls.setValue(0);
+        }
+    }
+
+    private void launchCore(CoreConfig config) {
         runner.start(config, new CoreProcessRunner.Listener() {
             @Override
             public void onLine(String line) {
@@ -545,20 +670,28 @@ final class FreeTurnLiteFrame extends JFrame {
 
     private void updateRawMode() {
         boolean raw = useRawArgs.isSelected();
-        boolean vkOptions = !raw && !isDirect();
+        boolean relayOptions = !raw && !isDirect();
+        // Аккаунт VK, его платформа и streams-per-cred нужны только VK Calls, не гостевому WorkSpace.
+        boolean vkOptions = relayOptions
+                && "vk".equals(CoreConfig.effectiveProvider(selected(provider), links.getText()));
         rawArgs.setEnabled(raw);
         peer.setEnabled(!raw);
         subUrl.setEnabled(!raw);
-        links.setEnabled(vkOptions);
+        links.setEnabled(relayOptions);
         listen.setEnabled(!raw);
         provider.setEnabled(!raw);
         platform.setEnabled(vkOptions);
         threads.setEnabled(!raw);
         streamsPerCred.setEnabled(vkOptions);
+        vkCalls.setEnabled(vkOptions);
+        int calls = (Integer) vkCalls.getValue();
+        vkCallsHint.setText(!vkOptions ? "только для звонков VK Calls с аккаунтом"
+                : calls == 0 ? "ссылки из Call links"
+                : "при запуске создаются новые звонки VK, Call links не используются");
         tcpMode.setEnabled(!raw);
         bond.setEnabled(!raw && tcpMode.isSelected());
         kcpFlags.setEnabled(!raw && tcpMode.isSelected());
-        udpTransport.setEnabled(vkOptions);
+        udpTransport.setEnabled(relayOptions);
         refreshVkSession(vkOptions);
         debug.setEnabled(!raw);
         routes.setEnabled(!raw);
@@ -618,9 +751,9 @@ final class FreeTurnLiteFrame extends JFrame {
 
     private void refreshRunningState() {
         boolean running = runner.isRunning();
-        status.setText(running ? "Запущен" : "Остановлен");
-        start.setEnabled(!running);
-        stop.setEnabled(running);
+        status.setText(creatingVkCalls ? "Создание звонков VK…" : running ? "Запущен" : "Остановлен");
+        start.setEnabled(!running && !creatingVkCalls);
+        stop.setEnabled(running || creatingVkCalls);
     }
 
     private void appendLog(String line) {
