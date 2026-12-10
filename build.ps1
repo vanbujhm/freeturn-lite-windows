@@ -1,6 +1,6 @@
 param(
     [string]$JdkHome = "C:\Program Files\Java\jdk-21",
-    [string]$AppVersion = "1.3.0"
+    [string]$AppVersion = "1.4.0"
 )
 
 $ErrorActionPreference = "Stop"
